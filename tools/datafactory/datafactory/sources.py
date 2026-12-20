@@ -61,12 +61,35 @@ def _request(url: str, data: bytes | None = None, headers: dict | None = None,
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
         except (urllib.error.URLError, TimeoutError) as error:
-            if attempt == retries - 1:
+            if attempt == retries - 1 or not _is_retryable(error):
                 raise
-            wait = 15 * (attempt + 1)
+            wait = _retry_wait(error, attempt)
             print(f"  reintento en {wait}s ({error})")
             time.sleep(wait)
     raise RuntimeError("unreachable")
+
+
+# Errores HTTP que pueden arreglarse solos: límite de peticiones y fallos del servidor
+RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+MAX_RETRY_WAIT = 300
+
+
+def _is_retryable(error: Exception) -> bool:
+    """Un 400 (consulta mal formada) o un 404 no cambian al reintentar: se
+    falla en el acto en vez de esperar varios minutos para nada."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in RETRYABLE_HTTP_CODES
+    return True
+
+
+def _retry_wait(error: Exception, attempt: int) -> int:
+    """Respeta la cabecera Retry-After (en segundos) si el servidor la envía."""
+    default = 15 * (attempt + 1)
+    if isinstance(error, urllib.error.HTTPError) and error.headers is not None:
+        value = error.headers.get("Retry-After", "")
+        if value.strip().isdigit():
+            return min(int(value), MAX_RETRY_WAIT)
+    return default
 
 
 def overpass(query: str) -> dict:
@@ -217,10 +240,22 @@ def commons_images(files: list[str]) -> dict[str, dict]:
 def fetch_junta(cache: Path) -> None:
     for name, url in JUNTA_DATASETS.items():
         print(f"Junta: {name}…")
-        raw = _request(url)
-        text = raw.decode("utf-8") if raw.startswith(b"\xef\xbb\xbf") else raw.decode("latin-1")
-        rows = list(csv.DictReader(io.StringIO(text.lstrip("﻿"))))
+        rows = list(csv.DictReader(io.StringIO(decode_csv(_request(url)))))
         _write_json(cache / f"junta_{name}.json", rows)
+
+
+def decode_csv(raw: bytes) -> str:
+    """Texto de un CSV en UTF-8 (con o sin BOM) o en Latin-1.
+
+    Antes solo se leía como UTF-8 si el archivo traía BOM, así que un UTF-8
+    sin BOM se leía como Latin-1 y «Mérida» acababa como «MÃ©rida», y ya no
+    cruzaba con los nombres de OpenStreetMap. Un Latin-1 con tildes casi nunca
+    es UTF-8 válido, así que probar UTF-8 primero es seguro.
+    """
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
 
 
 def fetch_enrichment(cache: Path, qids: list[str]) -> None:
